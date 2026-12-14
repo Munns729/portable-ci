@@ -490,6 +490,34 @@ Use it to fail fast; the merge verdict is still the full suite at the exact head
 moved mid-run. `ci attest-merge --head <sha40>` names every shard (or failed attempt) whose recorded head differs:
 `head-binding: shard 2 (…) records head X, not the head being attested (Y) — stale shard result refused`.
 
+### Lanes (`ci run --lane fast|full`)
+
+`--lane full` (default; env `CI_LANE`) is the normal run. `--lane fast` is for a repo that has declared a cheaper
+test selection for a class of change (the repo's own script decides; portable-ci never classifies paths). In `.localci`:
+
+```bash
+if [ "$CI_LANE" = fast ]; then
+  step "pytest" bash -c 'python scripts/ci_lane.py --select | tee "$CI_LANE_SELECTION_FILE" | xargs pytest -q'
+else
+  step "pytest" pytest -q
+fi
+```
+
+A fast run prints `portable-ci attestation: passed-fast @ <sha12> · N/N checks · lane fast · NOT a full-suite verdict`
+([`contract/fast-attestation.regex`](contract/fast-attestation.regex)); it never matches `contract/attestation.regex`. The step
+**must** write the selected test files to `$CI_LANE_SELECTION_FILE`, else the run is FAILED. `ci attest-merge` refuses
+any result whose lane is not `full` (check `[I]`); shard runs are always lane full.
+
+Every unscoped, unsharded `ci run` and every `ci attest-merge` success also prints one machine line
+([`contract/lane-verdict.regex`](contract/lane-verdict.regex)):
+
+```
+LANE-VERDICT v=1 lane=<fast|full> verdict=<pass|fail> head=<40 hex> base=<40 hex> selection=<64 hex|n/a> platform=<linux|windows> runner=portable-ci@<hex>
+```
+
+`lane=full` carries `selection=n/a`; `lane=fast` carries the sha256 of the sorted selection. A reader verifies `head` and
+`base` itself and recomputes the path class; the line carries none.
+
 ### Attestation record
 
 Every `ci run` ends with a SHA-stamped, copy-pasteable line stating exactly what

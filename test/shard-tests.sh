@@ -366,8 +366,26 @@ expect_refuse "an empty result file (killed mid-write)" G merge "$d"
 # ---- H: provenance ----------------------------------------------------------
 d="$(copy_base)"; setf "$d" 1 portable_ci_version '"0.0.1"'
 expect_refuse "shards produced by different portable-ci versions" H merge "$d"
-d="$(copy_base)"; setf "$d" 2 schema 2
+d="$(copy_base)"; setf "$d" 2 schema 3
 expect_refuse "unknown result schema" H merge "$d"
+# schema 1 (0.11.x, no lane/selection) is refused: an old/new mix is never aggregated
+d="$(copy_base)"; setf "$d" 2 schema 1
+expect_refuse "old schema 1 result mixed with schema 2" H merge "$d"
+
+# ---- I: lane. A non-full result is never aggregated -------------------------
+d="$(copy_base)"; out="$(merge "$d" --head "$HEADSHA" 2>/dev/null)"
+RXL="$ROOT/contract/lane-verdict.regex"
+ll="$(printf '%s\n' "$out" | grep '^LANE-VERDICT ' | head -1)"
+if [ "$(printf '%s\n' "$out" | grep -c '^LANE-VERDICT ')" -eq 1 ] && printf '%s\n' "$ll" | LC_ALL=C grep -Eq -f "$RXL" && printf '%s' "$ll" | grep -q " lane=full verdict=pass head=$HEADSHA .* selection=n/a "; then ok "lane: attest-merge success prints one LANE-VERDICT (lane=full, selection=n/a) matching the regex (positive control)"; else bad "attest-merge LANE-VERDICT: '$ll'"; fi
+d="$(copy_base)"; setf "$d" 1 lane '"fast"'
+expect_refuse "a shard result with lane=fast" I merge "$d"
+d="$(copy_base)"; setf "$d" 1 lane '"fast"'; setf "$d" 1 selection '"0000000000000000000000000000000000000000000000000000000000000000"'
+out="$(merge "$d" --head "$HEADSHA" 2>&1)"; rcl=$?
+if [ "$rcl" -eq 1 ] && printf '%s' "$out" | grep -q 'REFUSED \[I\]: lane' && ! printf '%s' "$out" | grep -q '^LANE-VERDICT \|^portable-ci attestation:'; then ok "lane: attest-merge on a lane=fast JSON exits 1, REFUSED [I] lane, no attestation, no LANE-VERDICT"; else bad "fast JSON (rc=$rcl): $out"; fi
+d="$(copy_base)"; setf "$d" 1 selection '"abc"'
+expect_refuse "lane=full but a selection hash" I merge "$d"
+d="$(copy_base)"; sed -i '/^  "lane":/d' "$d/s1/shard-result.json"
+expect_refuse "a schema-2 result with no lane key" I merge "$d"
 d="$(copy_base)"; setf "$d" 0 kind '"something-else"'
 expect_refuse "not a shard result" H merge "$d"
 
@@ -529,7 +547,7 @@ setcounts() { # DIR N passed skipped xfailed
 d="$(copy_base)"; setcounts "$d" 0 3 1 0; setcounts "$d" 1 2 0 0; setcounts "$d" 2 1 0 1
 out="$(merge "$d")"
 exp_tail="$(printf 'shard 0/3: 3 passed, 0 failed, 0 errors, 1 skipped\nshard 1/3: 2 passed, 0 failed, 0 errors, 0 skipped\nshard 2/3: 1 passed, 0 failed, 0 errors, 0 skipped\ntotal: 6 passed, 0 failed, 0 errors, 1 skipped')"
-if [ "$(printf '%s\n' "$out" | tail -4)" = "$exp_tail" ]; then ok "counts: per-shard lines and total equal the sum of the 3 fixture shards (6/0/0/1)"
+if [ "$(printf '%s\n' "$out" | grep -v '^LANE-VERDICT ' | tail -4)" = "$exp_tail" ]; then ok "counts: per-shard lines and total equal the sum of the 3 fixture shards (6/0/0/1)"
 else bad "counts totals: $out"; fi
 # line 1 is byte-identical to the format consumers parse (built independently from the fixture's own values)
 ver="$("$CI" --version | sed 's/^portable-ci //')"; asha="$(sha256sum "$CI" | cut -c1-12)"
@@ -543,7 +561,7 @@ else bad "line 1 changed: $(printf '%s\n' "$out" | sed -n 1p)"; fi
 d="$(copy_base)"; setcounts "$d" 0 3 1 0; setcounts "$d" 2 1 0 1; setf "$d" 1 counts '{"passed": null, "failed": null, "error": null, "skipped": null, "xfailed": null, "xpassed": null}'
 src="$(sed -n '/^_rj()/,/^}/p;/^_rj_obj()/,/^}/p;/^_ag_counts_report()/,/^}/p' "$CI")"
 out="$(bash -c "$src; _ag_counts_report '0|$d/s0/shard-result.json' '1|$d/s1/shard-result.json' '2|$d/s2/shard-result.json'")"
-if [ "$(printf '%s\n' "$out" | tail -1)" = "total: unavailable (shard 1 has no counts)" ] && ! printf '%s' "$out" | grep -q '^total: [0-9]'; then
+if [ "$(printf '%s\n' "$out" | grep -v '^LANE-VERDICT ' | tail -1)" = "total: unavailable (shard 1 has no counts)" ] && ! printf '%s' "$out" | grep -q '^total: [0-9]'; then
   ok "counts: a shard without counts -> 'total: unavailable', not a number"
 else bad "missing counts: $out"; fi
 expect_mentions "end to end, a shard result without counts is still refused" G "not six bare integers" merge "$d"

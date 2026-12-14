@@ -1,0 +1,1 @@
+^LANE-VERDICT v=1 lane=(fast|full) verdict=(pass|fail) head=([0-9a-f]{40}) base=([0-9a-f]{40}) selection=([0-9a-f]{64}|n/a) platform=(linux|windows) runner=portable-ci@([0-9a-f]{7,40})$

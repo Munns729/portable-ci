@@ -1283,6 +1283,71 @@ else
   ok "setsid not available: interrupt tests skipped"
 fi
 
+# ---- lane: `ci run --lane fast|full`, passed-fast, the LANE-VERDICT machine line ----
+RXL="$ROOT/contract/lane-verdict.regex"; RXF="$ROOT/contract/fast-attestation.regex"
+lane_line() { printf '%s\n' "$1" | grep '^LANE-VERDICT ' | head -1; }
+rxl() { printf '%s\n' "$1" | LC_ALL=C grep -Eq -f "$RXL"; }
+SEL_CFG='step "t" bash -c '"'"'if [ "$CI_LANE" = fast ]; then printf "tests/b.py\ntests/a.py\n" > "$CI_LANE_SELECTION_FILE"; fi'"'"
+
+# L1. a full run (default lane): still `passed @`, line 1 matches attestation.regex, + one LANE-VERDICT line
+fresh; recrepo; printf '%s\n' "$SEL_CFG" > .localci
+out="$("$CI" run 2>&1)"; rcl=$?; ll="$(lane_line "$out")"
+if [ "$rcl" -eq 0 ] && att_line "$out" | grep -q '^portable-ci attestation: passed @ [0-9a-f]\{12\} · 1/1 checks$'; then ok "lane: default run is lane full, line 1 unchanged ('passed @ <sha> · 1/1 checks')"; else bad "default lane line 1: $(att_line "$out")"; fi
+if [ "$(printf '%s\n' "$out" | grep -c '^LANE-VERDICT ')" -eq 1 ] && rxl "$ll" && printf '%s' "$ll" | grep -q ' lane=full verdict=pass head=[0-9a-f]\{40\} base=0\{40\} selection=n/a '; then ok "lane: a full run prints exactly one LANE-VERDICT line (lane=full, selection=n/a) matching contract/lane-verdict.regex"; else bad "full LANE-VERDICT: '$ll'"; fi
+if ! printf '%s\n' "$out" | grep -v '^LANE-VERDICT ' | grep -qi 'lane'; then ok "lane: apart from the LANE-VERDICT line, a full run's output never mentions a lane"; else bad "full run output changed: $(printf '%s\n' "$out" | grep -i lane)"; fi
+if rx_match "$(att_line "$out")"; then ok "lane: positive control — the full line matches attestation.regex"; else bad "lane control"; fi
+# head in the line is the real HEAD
+if printf '%s' "$ll" | grep -q " head=$(git rev-parse HEAD) "; then ok "lane: LANE-VERDICT head is the commit tested"; else bad "lane head: $ll"; fi
+# explicit --lane full behaves the same
+out="$("$CI" run --lane full 2>&1)"; if att_line "$out" | grep -q '^portable-ci attestation: passed @ ' && lane_line "$out" | grep -q ' lane=full '; then ok "lane: --lane full == the default"; else bad "--lane full: $out"; fi
+
+# L2. a fast run: passed-fast, never `passed @`, ends with the NOT-a-full-suite marker, lane=fast + selection hash
+out="$("$CI" run --lane fast 2>&1)"; rcl=$?; al="$(att_line "$out")"; ll="$(lane_line "$out")"
+want_sel="$(printf 'tests/a.py\ntests/b.py\n' | sha256sum | cut -d' ' -f1)"
+if [ "$rcl" -eq 0 ] && printf '%s' "$al" | grep -q '^portable-ci attestation: passed-fast @ [0-9a-f]\{12\} · 1/1 checks · lane fast · NOT a full-suite verdict$'; then ok "lane: a fast run prints passed-fast and ends '· lane fast · NOT a full-suite verdict'"; else bad "fast line: '$al'"; fi
+if ! printf '%s\n' "$out" | grep -q 'passed @ ' && ! printf '%s\n' "$out" | grep -q 'portable-ci: passed$'; then ok "lane: a fast run NEVER prints 'passed @'"; else bad "fast run printed passed @: $out"; fi
+if rxl "$ll" && printf '%s' "$ll" | grep -q " lane=fast verdict=pass .* selection=$want_sel "; then ok "lane: fast LANE-VERDICT carries the sha256 of the SORTED selection (and matches the regex)"; else bad "fast LANE-VERDICT: '$ll' want selection $want_sel"; fi
+if printf '%s\n' "$al" | LC_ALL=C grep -Eq -f "$RXF" && ! rx_match "$al"; then ok "lane: the fast line matches fast-attestation.regex and can NEVER match attestation.regex"; else bad "fast regexes: $al"; fi
+# negative controls for the regexes
+if printf '%s\n' "$al · x" | LC_ALL=C grep -Eq -f "$RXF"; then bad "fast regex accepts a suffix"; else ok "lane: fast-attestation.regex rejects an injected suffix"; fi
+for badl in "${ll/ lane=fast / lane=slow }" "${ll/ v=1 / v=2 }" "${ll/ platform=linux/ platform=mac}" "${ll} extra" "${ll}x"; do
+  if rxl "$badl"; then bad "lane regex accepted: $badl"; else ok "lane: lane-verdict.regex rejects a malformed line"; fi
+done
+rec="$(newest_record)"
+if grep -q '^  "verdict": "passed-fast"' "$rec" && grep -q '^  "lane": "fast"' "$rec" && grep -q "^  \"selection\": \"$want_sel\"" "$rec"; then ok "lane: the run record names verdict passed-fast, lane fast and the selection"; else bad "fast record: $(head -12 "$rec")"; fi
+
+# L3. a fast run that records no selection FAILS (its selection cannot be audited)
+printf 'step "t" true\n' > .localci
+out="$("$CI" run --lane fast 2>&1)"; rcl=$?
+if [ "$rcl" -ne 0 ] && att_line "$out" | grep -q '^portable-ci attestation: FAILED @ ' && lane_line "$out" | grep -q ' lane=fast verdict=fail ' && printf '%s' "$out" | grep -q 'lane fast REFUSED'; then ok "lane: a fast run with no recorded selection is FAILED (verdict=fail)"; else bad "no-selection fast run (rc=$rcl): $out"; fi
+# a failing fast run: FAILED, verdict=fail
+printf 'step "t" false\n' > .localci
+out="$("$CI" run --lane fast 2>&1)"; rcl=$?
+if [ "$rcl" -ne 0 ] && att_line "$out" | grep -q '^portable-ci attestation: FAILED @ ' && lane_line "$out" | grep -q ' verdict=fail '; then ok "lane: a failing fast run prints FAILED and verdict=fail"; else bad "failing fast: $out"; fi
+
+# L4. a fast result is no prior result: fast FAILED then a full pass is plain `passed`, not passed-on-rerun
+printf 'step "t" true\n' > .localci
+out="$("$CI" run 2>&1)"
+if att_line "$out" | grep -q '^portable-ci attestation: passed @ ' && ! printf '%s' "$out" | grep -q 'passed-on-rerun'; then ok "lane: a fast-lane record is no prior result for a full run"; else bad "fast record laundering: $(att_line "$out")"; fi
+
+# L5. refusals by name (exit 2) and the env var
+fresh; recrepo; printf '%s\n' "$SEL_CFG" > .localci
+for combo in "--lane fast --shard 0/2" "--lane fast --publish-status" "--lane fast --rerun-of $(git rev-parse HEAD)" "--lane fast --affected HEAD" "--lane bogus"; do
+  # shellcheck disable=SC2086
+  out="$("$CI" run $combo 2>&1)"; rcl=$?
+  if [ "$rcl" -eq 2 ] && ! printf '%s' "$out" | grep -q 'passed-fast'; then ok "lane: 'ci run $combo' is refused (exit 2)"; else bad "'$combo' (rc=$rcl): $out"; fi
+done
+out="$(CI_LANE=fast "$CI" run 2>&1)"; if att_line "$out" | grep -q 'passed-fast @ '; then ok "lane: CI_LANE=fast selects the fast lane"; else bad "CI_LANE env: $out"; fi
+out="$(CI_LANE=fast "$CI" run --shard 0/2 2>&1)"; rcl=$?; if [ "$rcl" -eq 2 ]; then ok "lane: CI_LANE=fast with --shard is refused too"; else bad "CI_LANE=fast shard (rc=$rcl)"; fi
+# a shard run is always lane full: its result says so, and it prints no LANE-VERDICT (it is 1/K)
+out="$("$CI" run --shard 0/1 2>&1)"
+if ! printf '%s\n' "$out" | grep -q '^LANE-VERDICT '; then ok "lane: a shard run prints no LANE-VERDICT line (1/K is not a lane verdict)"; else bad "shard LANE-VERDICT"; fi
+if [ -f .portable-ci/shard-result.json ] && grep -q '^  "lane": "full",' .portable-ci/shard-result.json && grep -q '^  "selection": "n/a",' .portable-ci/shard-result.json && grep -q '^  "schema": 2,' .portable-ci/shard-result.json; then ok "lane: a shard result is schema 2, lane full, selection n/a"; else bad "shard result lane fields"; fi
+# a scoped (--since) run is a subset: no LANE-VERDICT
+printf 'x2\n' > f && git add -A && gitcommit -m two
+out="$("$CI" run --since HEAD~1 2>&1)"
+if ! printf '%s\n' "$out" | grep -q '^LANE-VERDICT '; then ok "lane: a --since (scoped) run prints no LANE-VERDICT"; else bad "scoped LANE-VERDICT"; fi
+
 # 98. the version string equals the newest versioned CHANGELOG heading (a release cannot ship a stale VERSION)
 code_ver="$(sed -n 's/^VERSION="\(.*\)"$/\1/p' "$CI" | head -1)"
 log_ver="$(sed -n 's/^## \[\{0,1\}\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)\]\{0,1\}.*/\1/p' "$ROOT/CHANGELOG.md" | head -1)"
