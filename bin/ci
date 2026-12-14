@@ -12,7 +12,7 @@
 #
 # Usage:
 #   ci [run] [--config PATH] [--since REF] [--publish-status] [--context NAME] [--repo OWNER/REPO] [--list|--dry-run] [--no-lock]
-#   ci run --lane fast|full            # default full (env CI_LANE): fast prints `passed-fast`, never `passed`, and is NOT a full-suite verdict
+#   ci run --lane fast|full            # default full; ONLY this flag selects the lane (no env var): fast prints `passed-fast`, never `passed`, and is NOT a full-suite verdict
 #   ci run --shard I/K                 # run shard I (0-based) of K; writes .portable-ci/shard-result.json
 #   ci attest-merge --head SHA R1.json ... Rk.json   # aggregate K shard results into ONE attestation, or REFUSE
 #   ci init [--config PATH]
@@ -112,7 +112,8 @@ AFFECTED_SHA=""        # that ref resolved to a commit
 AFFECTED_MODE="all"    # hook | all (no hook declared, or the hook failed: ran everything)
 STEPS_DISPATCHED=0     # 1 once any step has been dispatched (an `affected_tests` hook must come BEFORE the steps)
 HEAD_BIND=""           # `--head SHA` on a shard run: the head the result may be bound to ("" = unbound)
-LANE="${CI_LANE:-full}"   # `--lane fast|full` (env CI_LANE): a fast run is labelled and never a full-suite verdict
+LANE="full"            # `--lane fast|full` (the flag only, never the environment): a fast run is labelled and never a full-suite verdict
+LANE_BASE_ARG=""       # `--lane-base SHA`: the base to print in LANE-VERDICT (a nightly's previous green head); default = remote main tip
 LANE_SELECTION="n/a"   # sha256 of the sorted selected-test list (fast lane only), else n/a
 LANE_SELECTION_FILE="" # fast lane: the file the repo's pytest step writes its selected test files to
 RERUN_OF=""            # `--rerun-of SHA`: this run is a recorded re-run of that (current HEAD) sha
@@ -1188,7 +1189,9 @@ attestation() {
 # UNSHARDED `ci run` and after every `ci attest-merge` success:
 #   LANE-VERDICT v=1 lane=<fast|full> verdict=<pass|fail> head=<40hex> base=<40hex> selection=<64hex|n/a> platform=<linux|windows> runner=portable-ci@<hex>
 # It carries NO path class: the reader recomputes the class from the diff and never trusts the line for it.
-# `base` = the tip of origin/main (CI_LANE_BASE overrides it, for a nightly's previous green head); 40 zeros if unknown.
+# `base` = the REMOTE tip of main (git ls-remote; never a local refs/remotes ref, which may be stale), or the sha given
+# with `--lane-base`; 40 zeros if it cannot be asked. A zero base makes no ancestry claim (a reader refuses it).
+# `verdict=pass` additionally requires a clean tree and, for a non-zero base, base an ancestor of head.
 # `runner` = the first 12 hex of this script's sha256 (the same stamp attest-merge prints after the version).
 _lane_platform() {
   case "$(uname -s 2>/dev/null)" in
@@ -1197,35 +1200,45 @@ _lane_platform() {
     *) echo "" ;;
   esac
 }
+_lane_runner() {
+  local me="${BASH_SOURCE[0]:-$0}" r=""
+  [ -r "$me" ] && r="$(_sha256 < "$me")"
+  printf '%s' "${r:0:12}"
+}
 _lane_base() {
-  local b="${CI_LANE_BASE:-}"
+  local b="$LANE_BASE_ARG" t=""
   if [ -z "$b" ]; then
-    b="$(git ls-remote origin refs/heads/main 2>/dev/null | cut -f1 | head -1 || true)"
-    [ -n "$b" ] || b="$(git rev-parse --verify -q refs/remotes/origin/main 2>/dev/null || true)"
+    command -v timeout >/dev/null 2>&1 && t="timeout 30"
+    # shellcheck disable=SC2086
+    b="$(GIT_TERMINAL_PROMPT=0 $t git ls-remote origin refs/heads/main 2>/dev/null | cut -f1 | head -1 || true)"
   fi
   case "$b" in *[!0-9a-f]*|'') b="" ;; esac
   [ "${#b}" -eq 40 ] || b="0000000000000000000000000000000000000000"
   printf '%s' "$b"
 }
-# _lane_verdict_line LANE VERDICT HEAD BASE SELECTION -> prints the line, or a one-line note on stderr and nothing
+# _lane_verdict_line LANE VERDICT HEAD BASE SELECTION PLATFORM RUNNER12 -> prints the line, or a note on stderr and nothing
 _lane_verdict_line() {
-  local plat me="${BASH_SOURCE[0]:-$0}" rsha=""
-  plat="$(_lane_platform)"
-  [ -r "$me" ] && rsha="$(_sha256 < "$me")"
-  rsha="${rsha:0:12}"
-  if [ -z "$plat" ] || [ "${#3}" -ne 40 ] || [ -z "$rsha" ]; then
+  if [ -z "$6" ] || [ "${#3}" -ne 40 ] || [ "${#7}" -lt 7 ]; then
     printf 'portable-ci: no LANE-VERDICT line (platform/head/runner not expressible in the grammar)\n' >&2
     return 0
   fi
   printf 'LANE-VERDICT v=1 lane=%s verdict=%s head=%s base=%s selection=%s platform=%s runner=portable-ci@%s\n' \
-    "$1" "$2" "$3" "$4" "$5" "$plat" "$rsha"
+    "$1" "$2" "$3" "$4" "$5" "$6" "$7"
 }
 # After the run: fold the fast lane's recorded selection into LANE_SELECTION. A fast run that did not record
 # its selection FAILS (an unlabelled selection cannot be audited).
 _lane_collect_selection() {
   [ "$LANE" = "fast" ] || return 0
-  if [ -f "$LANE_SELECTION_FILE" ]; then
-    LANE_SELECTION="$(tr -d '\r' < "$LANE_SELECTION_FILE" | LC_ALL=C sort | _sha256)"
+  # A fast lane is a subset by construction: a path predicate that skipped a step makes it a second subset.
+  if [ "$SKIPPED" -gt 0 ]; then
+    printf '%sportable-ci: lane fast REFUSED: a path predicate skipped a step (%s) — the run is FAILED%s\n' "$C_RED" "$SKIPPED_NAMES" "$C_RESET"
+    FAIL=1
+  fi
+  if [ -f "$LANE_SELECTION_FILE" ] && [ -n "$(tr -d '\r' < "$LANE_SELECTION_FILE" | grep -v '^[[:space:]]*$' | head -1)" ]; then
+    LANE_SELECTION="$(tr -d '\r' < "$LANE_SELECTION_FILE" | grep -v '^[[:space:]]*$' | LC_ALL=C sort -u | _sha256)"
+  elif [ -f "$LANE_SELECTION_FILE" ]; then
+    printf '%sportable-ci: lane fast REFUSED: the selection is EMPTY (no test selected) — the run is FAILED%s\n' "$C_RED" "$C_RESET"
+    LANE_SELECTION="n/a"; FAIL=1
   else
     printf '%sportable-ci: lane fast REFUSED: no step wrote its selected test files to $CI_LANE_SELECTION_FILE — the run is FAILED, its selection cannot be audited%s\n' "$C_RED" "$C_RESET"
     LANE_SELECTION="n/a"; FAIL=1
@@ -1235,8 +1248,18 @@ lane_verdict() {
   [ -z "$SHARD_COUNT" ] && [ -z "$AFFECTED_BASE" ] || return 0
   # A scoped or path-skipped run is a subset: it has no lane verdict.
   if [ -n "$SINCE" ] || [ "$SKIPPED" -gt 0 ]; then return 0; fi
-  local vd=pass; [ "$FAIL" -ne 0 ] && vd=fail
-  _lane_verdict_line "$LANE" "$vd" "$(git rev-parse --verify HEAD 2>/dev/null || true)" "$(_lane_base)" "$LANE_SELECTION"
+  local vd=pass hd bs; hd="$(git rev-parse --verify HEAD 2>/dev/null || true)"; bs="$(_lane_base)"
+  [ "$FAIL" -ne 0 ] && vd=fail
+  if [ -n "$(git status --porcelain 2>/dev/null | head -1)" ]; then
+    vd=fail; printf 'portable-ci: LANE-VERDICT verdict=fail: the working tree is not clean (a pass is only claimed for the commit itself)\n' >&2
+  fi
+  if [ "$bs" != "0000000000000000000000000000000000000000" ]; then
+    git cat-file -e "$bs^{commit}" 2>/dev/null || GIT_TERMINAL_PROMPT=0 git fetch -q origin "$bs" 2>/dev/null || true
+    if ! git merge-base --is-ancestor "$bs" "$hd" 2>/dev/null; then
+      vd=fail; printf 'portable-ci: LANE-VERDICT verdict=fail: base %s is not an ancestor of head (the branch is behind it, or base is unknown here)\n' "${bs:0:12}" >&2
+    fi
+  fi
+  _lane_verdict_line "$LANE" "$vd" "$hd" "$bs" "$LANE_SELECTION" "$(_lane_platform)" "$(_lane_runner)"
 }
 
 # Minimal JSON string escaping (backslash and double-quote) so descriptions and
@@ -1773,7 +1796,7 @@ HOOK
 # A missing file is recorded as empty; the aggregator then refuses naming the check.
 # Step names starting `shard-`, and the step named `fingerprint`, are plumbing: they must
 # pass but are not counted in N/N.
-SHARD_AGG_SCHEMA=2   # 2 (0.12.0): + lane, selection. Check H refuses a result of any other schema.
+SHARD_AGG_SCHEMA=2   # 2 (0.12.0): + lane, selection, platform, runner. Check H refuses a result of any other schema.
 
 _shard_tree_clean() {
   if [ -z "$(git status --porcelain -- . ':(exclude).portable-ci' 2>/dev/null | head -1)" ]; then
@@ -1889,6 +1912,8 @@ write_shard_result() {
     printf '  "schema": %s,\n' "$SHARD_AGG_SCHEMA"
     printf '  "kind": "portable-ci-shard-result",\n'
     printf '  "lane": "full",\n'
+    printf '  "platform": %s,\n' "$(_json_str "$(_lane_platform)")"
+    printf '  "runner": %s,\n' "$(_json_str "$(_lane_runner)")"
     printf '  "selection": "n/a",\n'
     printf '  "portable_ci_version": %s,\n' "$(_json_str "$VERSION")"
     printf '  "shard_index": %s,\n' "$SHARD_INDEX"
@@ -2075,7 +2100,7 @@ attest_merge() {
   n="${#ok[@]}"
 
   local -a idx=() cnt=() head=() tc0=() tc=() beh=() fp=() ch=() ph=() eh=() pa=() sd=() ex=() ver=() kind=() sch=() vd=()
-  local -a cfile=() efile=() gfile=() dir=() mm=() ln=() sel=()
+  local -a cfile=() efile=() gfile=() dir=() mm=() ln=() sel=() plat=() rnr=()
   for ((i = 0; i < n; i++)); do
     f="${ok[i]}"; dir[i]="$(dirname "$f")"
     sch[i]="$(_rj "$f" schema)"; kind[i]="$(_rj "$f" kind)"; ver[i]="$(_rj "$f" portable_ci_version)"
@@ -2084,7 +2109,7 @@ attest_merge() {
     fp[i]="$(_rj "$f" env_fingerprint)"; ch[i]="$(_rj "$f" collect_hash)"; ph[i]="$(_rj "$f" partition_hash)"
     eh[i]="$(_rj "$f" executed_nodes_hash)"; pa[i]="$(_rj "$f" pytest_args)"; sd[i]="$(_rj "$f" seed)"
     ex[i]="$(_rjraw "$f" exit)"; vd[i]="$(_rj "$f" verdict)"; mm[i]="$(_rj "$f" member_mode)"
-    ln[i]="$(_rj "$f" lane)"; sel[i]="$(_rj "$f" selection)"
+    ln[i]="$(_rj "$f" lane)"; sel[i]="$(_rj "$f" selection)"; plat[i]="$(_rj "$f" platform)"; rnr[i]="$(_rj "$f" runner)"
     # Fixed names, never taken from the JSON (a `../` path would read an unrelated file).
     cfile[i]="${dir[i]}/shard-collect.nodes"; efile[i]="${dir[i]}/shard-executed.nodes"; gfile[i]="${dir[i]}/shard-partition.groups"
   done
@@ -2121,6 +2146,14 @@ attest_merge() {
     if [ "${ln[i]}" != full ] || [ "${sel[i]}" != "n/a" ]; then
       _ag_fail I "lane: ${ok[i]} is lane '${ln[i]}' (selection '${sel[i]}'), not a full-suite result — a fast-lane result is never aggregated"
     fi
+  done
+
+  # I (cont.): the platform and the runner come from the SHARDS, never from this host. They must be known, and equal.
+  for ((i = 0; i < n; i++)); do
+    case "${plat[i]}" in linux|windows) ;; *) _ag_fail H "${ok[i]}: platform '${plat[i]}' is missing or not linux|windows (a verdict names the platform the shards ran on)" ;; esac
+    [ "${#rnr[i]}" -ge 7 ] && [ -z "${rnr[i]//[0-9a-f]/}" ] || _ag_fail H "${ok[i]}: runner '${rnr[i]}' is missing or not hex"
+    [ "${plat[i]}" = "${plat[0]}" ] || _ag_fail H "shards ran on different platforms: ${plat[0]} vs ${plat[i]} (${ok[i]}); a verdict needs one platform"
+    [ "${rnr[i]}" = "${rnr[0]}" ] || _ag_fail H "shards ran under different runners: ${rnr[0]} vs ${rnr[i]} (${ok[i]}); every shard must run the same bin/ci"
   done
 
   # A: same commit, clean tree, not behind main.
@@ -2385,7 +2418,9 @@ EOF_GL
     [ -n "$att" ] || continue
     if [ ! -r "$att" ] || [ ! -s "$att" ]; then _ag_fail G "failed attempt unreadable: $att"; continue; fi
     if [ "$(_rj "$att" kind)" != "portable-ci-shard-result" ] || [ "$(_rj "$att" schema)" != "$SHARD_AGG_SCHEMA" ]; then _ag_fail H "$att: not a shard result"; continue; fi
-    [ "$(_rj "$att" lane)" = full ] || _ag_fail I "lane: failed attempt $att is lane '$(_rj "$att" lane)', not full"
+    if [ "$(_rj "$att" lane)" != full ] || [ "$(_rj "$att" selection)" != "n/a" ]; then
+      _ag_fail I "lane: failed attempt $att is lane '$(_rj "$att" lane)' (selection '$(_rj "$att" selection)'), not a full-suite result"
+    fi
     [ "$(_rj "$att" head_sha)" = "$want_head" ] || _ag_fail A "head-binding: failed attempt $att is at head '$(_rj "$att" head_sha)', not $want_head — stale attempt refused"
     [ "$(_rj "$att" shard_count)" = "$k0" ] || _ag_fail G "failed attempt $att has shard_count '$(_rj "$att" shard_count)' (expected $k0)"
     if [ "$(_rjraw "$att" exit)" = 0 ] && [ "$(_rj "$att" verdict)" != FAILED ]; then _ag_fail G "$att is not a failed attempt (exit 0, verdict '$(_rj "$att" verdict)')"; continue; fi
@@ -2429,16 +2464,17 @@ EOF_GL
     parts="$parts shard${idx[j]}=$(_sha256 < "${ok[j]}" | cut -c1-12)/$({ cat "${ok[j]}" "${cfile[j]}" "${efile[j]}"; [ ! -f "${gfile[j]}" ] || cat "${gfile[j]}"; } | _sha256 | cut -c1-12)"
   done
   printf 'shard-results (sha256 json/json+lists, post these):%s\n' "$parts"
+  # Line 3 (after the attestation and the shard-results digest: lines 1-2 and the final counts are unchanged): the machine line, platform and runner from the shards.
+  local lmain; lmain="$(_rj "${ok[0]}" main_sha)"
+  case "$lmain" in *[!0-9a-f]*|'') lmain="" ;; esac
+  [ "${#lmain}" -eq 40 ] || lmain="0000000000000000000000000000000000000000"
+  _lane_verdict_line full pass "${head[0]}" "$lmain" "n/a" "${plat[0]}" "${rnr[0]}"
   # Summed counts, so a consumer gating on a minimum passed count need not re-read each shard result.
   # Only the merged (passing) shard results are summed; a failed attempt is noted, never counted.
   local -a cpairs=()
   for ((j = 0; j < n; j++)); do cpairs+=("${idx[j]}|${ok[j]}"); done
   _ag_counts_report "${cpairs[@]}"
   for att in "${att_notes[@]:-}"; do [ -n "$att" ] && printf '%s\n' "$att"; done
-  local lmain; lmain="$(_rj "${ok[0]}" main_sha)"
-  case "$lmain" in *[!0-9a-f]*|'') lmain="" ;; esac
-  [ "${#lmain}" -eq 40 ] || lmain="0000000000000000000000000000000000000000"
-  _lane_verdict_line full pass "${head[0]}" "$lmain" "n/a"
   return 0
 }
 
@@ -2509,6 +2545,7 @@ while [ $# -gt 0 ]; do
       shift 2 ;;
     --affected)       AFFECTED_BASE="${2:-}"; [ $# -ge 2 ] && [ -n "$AFFECTED_BASE" ] || { echo "portable-ci: --affected needs a base ref" >&2; exit 2; }; shift 2 ;;
     --lane)           [ $# -ge 2 ] || { echo "portable-ci: --lane needs fast|full" >&2; exit 2; }; LANE="$2"; shift 2 ;;
+    --lane-base)      [ $# -ge 2 ] || { echo "portable-ci: --lane-base needs a 40-hex sha" >&2; exit 2; }; LANE_BASE_ARG="$2"; shift 2 ;;
     --head)           HEAD_BIND="${2:-}"; [ $# -ge 2 ] || { echo "portable-ci: --head needs a sha" >&2; exit 2; }; shift 2 ;;
     --context)        STATUS_CONTEXT="$2"; shift 2 ;;
     --repo)           REPO="$2"; shift 2 ;;
@@ -2520,17 +2557,25 @@ done
 # ---------- lane rules ----------
 case "$LANE" in
   fast|full) ;;
-  *) echo "portable-ci: --lane / CI_LANE must be fast or full, got '$LANE'" >&2; exit 2 ;;
+  *) echo "portable-ci: --lane must be fast or full, got '$LANE'" >&2; exit 2 ;;
 esac
+if [ -n "$LANE_BASE_ARG" ]; then
+  case "$LANE_BASE_ARG" in *[!0-9a-f]*) echo "portable-ci: --lane-base refused: '$LANE_BASE_ARG' is not a 40-hex sha" >&2; exit 2 ;; esac
+  [ "${#LANE_BASE_ARG}" -eq 40 ] || { echo "portable-ci: --lane-base refused: '$LANE_BASE_ARG' is not a 40-hex sha" >&2; exit 2; }
+fi
 if [ "$LANE" = "fast" ] && [ "$MODE" = "run" ]; then
   # Each combination would let a fast result be read as, or published as, a full-suite verdict.
   [ -z "$SHARD_COUNT" ] || { echo "portable-ci: --lane fast refused: a shard run is always lane full (a shard result feeds attest-merge, which refuses a fast lane)" >&2; exit 2; }
   [ -z "$AFFECTED_BASE" ] || { echo "portable-ci: --lane fast refused: it cannot be combined with --affected (both are partial; pick one)" >&2; exit 2; }
   [ "$PUBLISH_STATUS" -eq 0 ] || { echo "portable-ci: --lane fast refused: --publish-status would post a fast result as a commit status" >&2; exit 2; }
   [ -z "$RERUN_OF" ] || { echo "portable-ci: --lane fast refused: --rerun-of re-judges a full run" >&2; exit 2; }
+  [ -z "$SINCE" ] || { echo "portable-ci: --lane fast refused: it cannot be combined with --since (both scope the run; pick one)" >&2; exit 2; }
 fi
-# The lane is visible to .localci (it picks the pytest step); a fast run also gets a file to record its selection in.
-export CI_LANE="$LANE"
+# The lane comes ONLY from --lane. An ambient CI_LANE is erased so a config that still reads it can never run a
+# different lane than the one portable-ci labels. Steps read $PORTABLE_CI_LANE (set here, never read back); a fast
+# run also gets a file to record its selection in.
+unset CI_LANE CI_LANE_BASE
+export PORTABLE_CI_LANE="$LANE"
 if [ "$LANE" = "fast" ] && [ "$MODE" = "run" ]; then
   LANE_SELECTION_FILE="$(mktemp "${TMPDIR:-/tmp}/portable-ci-selection.XXXXXX")" && rm -f "$LANE_SELECTION_FILE"
   export CI_LANE_SELECTION_FILE="$LANE_SELECTION_FILE"
@@ -2706,9 +2751,10 @@ fi
 
 _lane_collect_selection
 finalize_verdict
+# A shard result that could not be written (HEAD moved mid-run, unwritable) FAILS the shard: no passed line, nonzero exit.
+if [ -n "$SHARD_COUNT" ] && ! write_shard_result; then FAIL=1; finalize_verdict; fi
 write_run_record
 RUN_RECORDED=1
-[ -z "$SHARD_COUNT" ] || write_shard_result || true
 
 [ "$PUBLISH_STATUS" -eq 1 ] && publish_status
 
@@ -2720,7 +2766,7 @@ elif [ "$FAIL" -ne 0 ]; then
 elif [ "$VERDICT" = "passed-on-rerun" ]; then
   printf '%sportable-ci: passed on re-run — a WEAKER verdict: this sha failed before (see flaked: below)%s\n' "$C_GREEN" "$C_RESET"
 elif [ "$VERDICT" = "passed-fast" ]; then
-  printf '%sportable-ci: passed-fast (lane fast — NOT a full-suite verdict)%s\n' "$C_GREEN" "$C_RESET"
+  printf '%sportable-ci: fast lane steps ok (lane fast — NOT a full-suite verdict)%s\n' "$C_GREEN" "$C_RESET"
 else
   printf '%sportable-ci: passed%s\n' "$C_GREEN" "$C_RESET"
 fi

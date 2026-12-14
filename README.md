@@ -492,11 +492,12 @@ moved mid-run. `ci attest-merge --head <sha40>` names every shard (or failed att
 
 ### Lanes (`ci run --lane fast|full`)
 
-`--lane full` (default; env `CI_LANE`) is the normal run. `--lane fast` is for a repo that has declared a cheaper
-test selection for a class of change (the repo's own script decides; portable-ci never classifies paths). In `.localci`:
+`--lane full` (the default) is the normal run. `--lane fast` is for a repo that has declared a cheaper test selection for a class
+of change (the repo's own script decides; portable-ci never classifies paths). **Only the flag selects the lane, never the
+environment** (an ambient `CI_LANE` is erased). Steps read `$PORTABLE_CI_LANE`:
 
 ```bash
-if [ "$CI_LANE" = fast ]; then
+if [ "$PORTABLE_CI_LANE" = fast ]; then
   step "pytest" bash -c 'python scripts/ci_lane.py --select | tee "$CI_LANE_SELECTION_FILE" | xargs pytest -q'
 else
   step "pytest" pytest -q
@@ -504,19 +505,23 @@ fi
 ```
 
 A fast run prints `portable-ci attestation: passed-fast @ <sha12> · N/N checks · lane fast · NOT a full-suite verdict`
-([`contract/fast-attestation.regex`](contract/fast-attestation.regex)); it never matches `contract/attestation.regex`. The step
-**must** write the selected test files to `$CI_LANE_SELECTION_FILE`, else the run is FAILED. `ci attest-merge` refuses
-any result whose lane is not `full` (check `[I]`); shard runs are always lane full.
+([`contract/fast-attestation.regex`](contract/fast-attestation.regex)); it never matches `contract/attestation.regex`. Match ` @`
+after the verdict word: `passed-fast` starts with `passed`. The step **must** write the selected test files to
+`$CI_LANE_SELECTION_FILE`, and the list must not be empty, else the run is FAILED. `ci attest-merge` refuses any result whose lane is
+not `full` (check `[I]`); shard runs are always lane full. `--lane fast` refuses `--shard`, `--affected`, `--since`, `--publish-status`
+and `--rerun-of`.
 
 Every unscoped, unsharded `ci run` and every `ci attest-merge` success also prints one machine line
-([`contract/lane-verdict.regex`](contract/lane-verdict.regex)):
+([`contract/lane-verdict.regex`](contract/lane-verdict.regex); a POSIX ERE, also valid in Python `re` on UTF-8 text):
 
 ```
 LANE-VERDICT v=1 lane=<fast|full> verdict=<pass|fail> head=<40 hex> base=<40 hex> selection=<64 hex|n/a> platform=<linux|windows> runner=portable-ci@<hex>
 ```
 
-`lane=full` carries `selection=n/a`; `lane=fast` carries the sha256 of the sorted selection. A reader verifies `head` and
-`base` itself and recomputes the path class; the line carries none.
+`lane=full` carries `selection=n/a`; `lane=fast` carries the sha256 of the sorted, de-duplicated selection (the regex enforces the
+coupling). `verdict=pass` needs passing steps, a clean tree and (non-zero base) base an ancestor of head. `base` is the remote main
+tip (never a local ref), `--lane-base SHA`, or 40 zeros. For `attest-merge` the line is output line 3 and `platform`/`runner` are the
+shards'. A reader verifies `head` and `base` itself and recomputes the path class; the line carries none.
 
 ### Attestation record
 

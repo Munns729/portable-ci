@@ -11,7 +11,7 @@ a merged change is not yet a release.
 
 ## [Unreleased]
 
-## [0.12.0] - 2026-11-17
+## [0.12.0] - 2026-12-14
 
 (Includes the unreleased #32 entries below. The operator's box cuts the release; this PR does not.)
 
@@ -39,23 +39,38 @@ a merged change is not yet a release.
   (also for a result with no recorded head, and a `--failed-attempt` at another head). One test per exit site.
 
 ### Added (lanes)
-- **`ci run --lane fast|full`** (default `full`; env `CI_LANE`, which `.localci` reads to pick its pytest step). A fast run
+- **`ci run --lane fast|full`** (default `full`). **Only the flag selects a lane: there is no environment variable.** An ambient
+  `CI_LANE` is erased (`unset`) so a config can never run a different lane from the one portable-ci labels; steps read
+  **`$PORTABLE_CI_LANE`** (set by portable-ci, never read back). A repo whose `.localci` used to read `CI_LANE` (Streamline's
+  will) must read `$PORTABLE_CI_LANE` instead, and its caller must pass `--lane fast` itself. A fast run
   prints `portable-ci attestation: passed-fast @ <sha12> · N/N checks · lane fast · NOT a full-suite verdict`: the word
   `passed-fast`, never `passed` or `passed-on-rerun`; a failing fast run prints `FAILED` as before. The line matches
-  [`contract/fast-attestation.regex`](contract/fast-attestation.regex) and never `contract/attestation.regex`, so a strict
-  reader of the full grammar rejects it. The fast step must write its selected test files to `$CI_LANE_SELECTION_FILE`;
-  a fast run that does not is FAILED (`lane fast REFUSED`). A fast record is no prior result (it never makes a later full
-  pass `passed-on-rerun`). `--lane fast` refuses `--shard`, `--affected`, `--publish-status` and `--rerun-of` (exit 2), and
-  so does `CI_LANE=fast` with `--shard`. The repo owns "which paths need full"; portable-ci only labels the lane.
-- **`LANE-VERDICT v=1 …` machine line** ([`contract/lane-verdict.regex`](contract/lane-verdict.regex)): printed after the
-  attestation of every unscoped, unsharded `ci run`, and after every `ci attest-merge` success (`lane=full`,
-  `selection=n/a`). Fields: lane, verdict (`pass` for passed/passed-fast/passed-on-rerun), head, base (tip of origin/main;
-  `CI_LANE_BASE` overrides; 40 zeros if unknown), selection (sha256 of the sorted selected-test list for fast, else
-  `n/a`), platform (linux|windows), runner (first 12 hex of this script's sha256). No path class is carried: a reader
-  recomputes it. Not printed for a `--shard`, `--affected`, `--since` or path-skipped run: those are subsets with no lane verdict.
-- **`attest-merge` check `[I]`** refuses any shard result or failed attempt whose `lane` is not `full` (or whose
-  `selection` is not `n/a`). The shard result JSON is **schema 2** (adds `lane`, `selection`); check `[H]` refuses a
-  schema-1 result mixed with schema-2 ones. Shard runs are always lane full. The run record also gains `lane`, `selection`.
+  [`contract/fast-attestation.regex`](contract/fast-attestation.regex) and never `contract/attestation.regex`. **A reader must
+  match ` @` after the verdict word: `passed-fast` starts with `passed`, so a bare prefix match accepts it.** The run's final
+  human line is `portable-ci: fast lane steps ok (lane fast — NOT a full-suite verdict)`, which no `portable-ci: passed` prefix
+  match catches. The fast step must write its selected test files to `$CI_LANE_SELECTION_FILE`; a fast run that does not, or
+  whose selection is empty (no test selected), is FAILED (`lane fast REFUSED`). The selection hash is sha256 of the sorted,
+  de-duplicated, blank-free list. A fast run that skipped a step by path predicate is FAILED. A fast record is no prior result
+  (it never makes a later full pass `passed-on-rerun`). `--lane fast` refuses `--shard`, `--affected`, `--since`,
+  `--publish-status` and `--rerun-of` (exit 2). The repo owns "which paths need full"; portable-ci only labels the lane. The exit
+  status of a fast run is 0 on pass (it is not a verdict: read the line).
+- **`LANE-VERDICT v=1 …` machine line** ([`contract/lane-verdict.regex`](contract/lane-verdict.regex); two alternations enforce
+  `lane=full` only with `selection=n/a` and `lane=fast` only with a 64-hex hash). Printed after the attestation (and record line)
+  of every unscoped, unsharded `ci run`, and as **output line 3** of every `ci attest-merge` success (after the attestation and the `shard-results` digest), so lines 1-2 and
+  the final per-shard counts / `total:` are unchanged. Fields: lane, verdict, head, base, selection, platform, runner. For `ci run`, `verdict=pass`
+  needs the steps to pass, a **clean working tree** (`git status --porcelain` empty at the end), and, for a non-zero base, **base an
+  ancestor of head**; otherwise `verdict=fail` (the attestation line is unchanged). `base` is the REMOTE tip of main
+  (`git ls-remote`, 30 s timeout, no prompt; a stale local `refs/remotes/origin/main` is never read), or `--lane-base <40-hex>`
+  (a nightly's previous green head); 40 zeros if it cannot be asked, which asserts no ancestry (a reader refuses it). `runner` is the
+  first 12 hex of the `bin/ci` sha256, not a git sha (the release notes will list that hash per tag). Not printed for a `--shard`,
+  `--affected`, `--since` or path-skipped run: those are subsets. For `attest-merge`, `platform` and `runner` are the SHARDS'.
+- **`attest-merge` check `[I]`** refuses any shard result or failed attempt whose `lane` is not `full` or whose `selection` is not
+  `n/a`. The shard result JSON is **schema 2** (adds `lane`, `selection`, `platform`, `runner`); check `[H]` refuses a schema-1
+  result mixed with schema-2 ones, a missing or non-`linux|windows` platform, shards on different platforms, and shards under
+  different runners. Shard runs are always lane full. The run record also gains `lane`, `selection`.
+- **A shard whose head moved mid-run now FAILS** (exit non-zero, `shard-result: FAILED`, no result written). The head-binding
+  refusal used to be swallowed (`write_shard_result || true`), leaving a green shard line with no result.
+- Tests: `test/lane-tests.sh` (new), `test/shard-mutation.sh` now plants a fault in check `[I]` and in each lane guard.
 
 ### Changed (consumer-visible)
 - **The run-record path left the attestation line.** `ci run` used to append ` · record: <path>` to line 1; it is now

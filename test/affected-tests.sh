@@ -195,6 +195,11 @@ L
 git add -A; gc -q -m cfg 2>/dev/null; CFGHEAD="$(git rev-parse HEAD)"
 out="$("$CI" run --shard 0/1 --head "$CFGHEAD" 2>&1)"
 if printf '%s' "$out" | grep -q 'REFUSED \[head-binding\]' && [ ! -e .portable-ci/shard-result.json ]; then ok "head binding [write site]: HEAD moved mid-run -> result refused, none written"; else bad "write site: $out"; fi
+# ...and the refusal PROPAGATES: nonzero exit, verdict FAILED, never a `shard-result: passed` line (was swallowed by `|| true`)
+git reset -q --hard "$CFGHEAD"
+out="$("$CI" run --shard 0/1 --head "$CFGHEAD" 2>&1)"; rc=$?
+if [ "$rc" -ne 0 ] && ! printf '%s\n' "$out" | grep -q '^portable-ci shard-result: passed' && printf '%s\n' "$out" | grep -q '^portable-ci shard-result: FAILED'; then ok "head binding [write site]: the refusal propagates (exit $rc, shard-result: FAILED, no 'passed' line)"; else bad "write-site refusal swallowed (rc=$rc): $out"; fi
+git reset -q --hard "$CFGHEAD"
 out="$("$CI" run --shard 0/1 2>&1)"
 if printf '%s' "$out" | grep -q 'shard result: ' && [ -s .portable-ci/shard-result.json ]; then ok "head binding: an unbound shard run still writes its result (back-compat)"; else bad "unbound: $out"; fi
 
