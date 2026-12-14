@@ -465,6 +465,64 @@ once. If a format-2 plan splits one into groups, `ci run --shard` refuses the ru
 written (after the step that writes it, before the next step), naming the file; no test runs. Check F's
 meaning is unchanged.
 
+### Affected-test runs (`ci run --affected <base-ref>`)
+
+Run only what the change can break, as a fast pre-check. The mapping is yours, declared in `.localci` **before** the steps:
+
+```bash
+# paths on stdin, test ids on stdout
+affected_tests bash -c 'sed -n "s|^src/\(.*\)\.py$|tests/test_\1.py|p"'
+step "test" bash -c 'pytest -q $CI_AFFECTED_TESTS'
+```
+
+`$CI_AFFECTED_TESTS` is the hook's output (empty = nothing affected), `$CI_AFFECTED_MODE` is `hook` or `all`. With no hook,
+or one that fails, the run **falls back to everything**. The line states the selection (`affected-tests: N`, or `all`), so an
+empty hook result reads as `affected-tests: 0`, not as a silent pass. `affected_tests` must be declared before the first step:
+one declared after a step is refused (exit 2), because that step already ran without a selection.
+
+**The result is never a verdict.** The line is `portable-ci partial-run: partial (affected vs <base12>) · steps-passed · head <sha12> · …
+· NOT a verdict`. It has no `portable-ci attestation:` prefix and no `passed @ <sha>`, matches neither `contract/attestation.regex` nor
+`contract/shard-result.regex`, and `attest-merge` refuses a shard result marked partial. The run record's verdict is `partial`. The exit
+status says whether the steps that ran passed. `--affected` refuses `--shard`, `--since`, `--publish-status`, `--rerun-of` and `--head`.
+Use it to fail fast; the merge verdict is still the full suite at the exact head.
+
+**Head binding.** `ci run --shard I/K --head <sha40>` refuses unless the checkout is at that head, and refuses to write a result if HEAD
+moved mid-run. `ci attest-merge --head <sha40>` names every shard (or failed attempt) whose recorded head differs:
+`head-binding: shard 2 (…) records head X, not the head being attested (Y) — stale shard result refused`.
+
+### Lanes (`ci run --lane fast|full`)
+
+`--lane full` (the default) is the normal run. `--lane fast` is for a repo that has declared a cheaper test selection for a class
+of change (the repo's own script decides; portable-ci never classifies paths). **Only the flag selects the lane, never the
+environment** (an ambient `CI_LANE` is erased). Steps read `$PORTABLE_CI_LANE`:
+
+```bash
+if [ "$PORTABLE_CI_LANE" = fast ]; then
+  step "pytest" bash -c 'python scripts/ci_lane.py --select | tee "$CI_LANE_SELECTION_FILE" | xargs pytest -q'
+else
+  step "pytest" pytest -q
+fi
+```
+
+A fast run prints `portable-ci attestation: passed-fast @ <sha12> · N/N checks · lane fast · NOT a full-suite verdict`
+([`contract/fast-attestation.regex`](contract/fast-attestation.regex)); it never matches `contract/attestation.regex`. Match ` @`
+after the verdict word: `passed-fast` starts with `passed`. The step **must** write the selected test files to
+`$CI_LANE_SELECTION_FILE`, and the list must not be empty, else the run is FAILED. `ci attest-merge` refuses any result whose lane is
+not `full` (check `[I]`); shard runs are always lane full. `--lane fast` refuses `--shard`, `--affected`, `--since`, `--publish-status`
+and `--rerun-of`.
+
+Every unscoped, unsharded `ci run` and every `ci attest-merge` success also prints one machine line
+([`contract/lane-verdict.regex`](contract/lane-verdict.regex); a POSIX ERE, also valid in Python `re` on UTF-8 text):
+
+```
+LANE-VERDICT v=1 lane=<fast|full> verdict=<pass|fail> head=<40 hex> base=<40 hex> selection=<64 hex|n/a> platform=<linux|windows> runner=portable-ci@<hex>
+```
+
+`lane=full` carries `selection=n/a`; `lane=fast` carries the sha256 of the sorted, de-duplicated selection (the regex enforces the
+coupling). `verdict=pass` needs passing steps, a clean tree and (non-zero base) base an ancestor of head. `base` is the remote main
+tip (never a local ref), `--lane-base SHA`, or 40 zeros. For `attest-merge` the line is output line 3 and `platform`/`runner` are the
+shards'. A reader verifies `head` and `base` itself and recomputes the path class; the line carries none.
+
 ### Attestation record
 
 Every `ci run` ends with a SHA-stamped, copy-pasteable line stating exactly what

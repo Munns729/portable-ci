@@ -366,8 +366,51 @@ expect_refuse "an empty result file (killed mid-write)" G merge "$d"
 # ---- H: provenance ----------------------------------------------------------
 d="$(copy_base)"; setf "$d" 1 portable_ci_version '"0.0.1"'
 expect_refuse "shards produced by different portable-ci versions" H merge "$d"
-d="$(copy_base)"; setf "$d" 2 schema 2
+d="$(copy_base)"; setf "$d" 2 schema 3
 expect_refuse "unknown result schema" H merge "$d"
+# schema 1 (0.11.x, no lane/selection) is refused: an old/new mix is never aggregated
+d="$(copy_base)"; setf "$d" 2 schema 1
+expect_refuse "old schema 1 result mixed with schema 2" H merge "$d"
+
+# ---- I: lane. A non-full result is never aggregated -------------------------
+RXL="$ROOT/contract/lane-verdict.regex"
+d="$(copy_base)"; out="$(merge "$d" --head "$HEADSHA" 2>/dev/null)"
+ll="$(printf '%s\n' "$out" | grep '^LANE-VERDICT ' | head -1)"
+if [ "$(printf '%s\n' "$out" | grep -c '^LANE-VERDICT ')" -eq 1 ] && printf '%s\n' "$ll" | LC_ALL=C grep -Eq -f "$RXL" && printf '%s' "$ll" | grep -q " lane=full verdict=pass head=$HEADSHA .* selection=n/a "; then ok "lane: attest-merge success prints one LANE-VERDICT (lane=full, selection=n/a) matching the regex (positive control)"; else bad "attest-merge LANE-VERDICT: '$ll'"; fi
+d="$(copy_base)"; setf "$d" 1 lane '"fast"'
+expect_refuse "a shard result with lane=fast" I merge "$d"
+d="$(copy_base)"; setf "$d" 1 lane '"fast"'; setf "$d" 1 selection '"0000000000000000000000000000000000000000000000000000000000000000"'
+out="$(merge "$d" --head "$HEADSHA" 2>&1)"; rcl=$?
+if [ "$rcl" -eq 1 ] && printf '%s' "$out" | grep -q 'REFUSED \[I\]: lane' && ! printf '%s' "$out" | grep -q '^LANE-VERDICT \|^portable-ci attestation:'; then ok "lane: attest-merge on a lane=fast JSON exits 1, REFUSED [I] lane, no attestation, no LANE-VERDICT"; else bad "fast JSON (rc=$rcl): $out"; fi
+d="$(copy_base)"; setf "$d" 1 selection '"abc"'
+expect_refuse "lane=full but a selection hash" I merge "$d"
+# the machine line is LINE 3 (after the attestation and the shard-results digest): lines 1-2 and the final counts are unchanged
+d="$(copy_base)"; out="$(merge "$d" 2>/dev/null)"
+if printf '%s\n' "$out" | sed -n 3p | grep -q '^LANE-VERDICT ' && printf '%s\n' "$out" | tail -1 | grep -q '^total: '; then ok "lane: LANE-VERDICT is output line 3; the attestation (1), shard-results (2) and the final 'total:' are untouched"; else bad "LANE-VERDICT position: $out"; fi
+# platform and runner come from the SHARDS: the line prints theirs, not this host's
+d="$(copy_base)"; for n in 0 1 2; do setf "$d" $n platform '"windows"'; done
+out="$(merge "$d" 2>/dev/null)"; ll="$(printf '%s\n' "$out" | grep '^LANE-VERDICT ' | head -1)"
+if printf '%s' "$ll" | grep -q ' platform=windows ' && printf '%s\n' "$ll" | LC_ALL=C grep -Eq -f "$RXL"; then ok "lane: the LANE-VERDICT platform is the shards' (all windows -> platform=windows, whatever the aggregator host)"; else bad "shard platform not printed: $ll"; fi
+d="$(copy_base)"; setf "$d" 1 platform '"windows"'
+expect_mentions "shards on mixed platforms (linux + windows)" H "different platforms" merge "$d"
+d="$(copy_base)"; setf "$d" 2 platform '"darwin"'; setf "$d" 0 platform '"darwin"'; setf "$d" 1 platform '"darwin"'
+expect_mentions "a platform that is not linux|windows" H "not linux|windows" merge "$d"
+d="$(copy_base)"; sed -i '/^  "platform":/d' "$d/s1/shard-result.json"
+expect_mentions "a shard result with no platform field" H "platform" merge "$d"
+d="$(copy_base)"; setf "$d" 1 runner '"0123456789ab"'
+expect_mentions "shards under different runners" H "different runners" merge "$d"
+d="$(copy_base)"; for n in 0 1 2; do setf "$d" $n runner '"0123456789ab"'; done
+out="$(merge "$d" 2>/dev/null)"; if printf '%s\n' "$out" | grep '^LANE-VERDICT ' | grep -q ' runner=portable-ci@0123456789ab$'; then ok "lane: the LANE-VERDICT runner is the shards' (all 0123456789ab)"; else bad "shard runner not printed: $out"; fi
+# a failed attempt that is not a full-suite result is refused too (lane, and selection)
+mkatt2() { cp "$BASE/s1/shard-result.json" "$1/att.json"; sed -i 's|^  "exit": .*|  "exit": 1,|; s|^  "verdict": .*|  "verdict": "FAILED",|; s|^  "failed_tests": .*|  "failed_tests": ["tests/test_a.py::test_one"],|' "$1/att.json"; }
+d="$(copy_base)"; mkatt2 "$d"; sed -i 's|^  "lane": .*|  "lane": "fast",|' "$d/att.json"
+expect_refuse "a failed attempt with lane=fast" I merge "$d" --failed-attempt "$d/att.json"
+d="$(copy_base)"; mkatt2 "$d"; sed -i 's|^  "selection": .*|  "selection": "0000000000000000000000000000000000000000000000000000000000000000",|' "$d/att.json"
+expect_refuse "a failed attempt with a selection hash" I merge "$d" --failed-attempt "$d/att.json"
+d="$(copy_base)"; mkatt2 "$d"; out="$(merge "$d" --failed-attempt "$d/att.json" 2>&1)"
+if printf '%s' "$out" | grep -q '^portable-ci attestation: passed-on-rerun'; then ok "check I: positive control — the same failed attempt as lane=full/n/a is accepted"; else bad "attempt control: $out"; fi
+d="$(copy_base)"; sed -i '/^  "lane":/d' "$d/s1/shard-result.json"
+expect_refuse "a schema-2 result with no lane key" I merge "$d"
 d="$(copy_base)"; setf "$d" 0 kind '"something-else"'
 expect_refuse "not a shard result" H merge "$d"
 
