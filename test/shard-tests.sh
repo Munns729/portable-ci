@@ -139,7 +139,7 @@ printf '%s' "$out" | grep -q '^shard-results (sha256 json/json+lists, post these
   && ok "all-good: per-shard result digests printed (H audit trail)" || bad "digests: $out"
 # order of arguments must not matter
 out2="$("$CI" attest-merge --head "$HEADSHA" "$d/s2/shard-result.json" "$d/s0/shard-result.json" "$d/s1/shard-result.json" 2>&1)"
-[ "$(printf '%s' "$out" | head -1)" = "$(printf '%s' "$out2" | head -1)" ] && ok "all-good: argument order does not change the attestation" || bad "order: $out2"
+[ -n "$(printf '%s\n' "$out2" | grep '^portable-ci attestation: ')" ] && [ "$(printf '%s\n' "$out" | grep '^portable-ci attestation: ')" = "$(printf '%s\n' "$out2" | grep '^portable-ci attestation: ')" ] && ok "all-good: argument order does not change the attestation" || bad "order: $out2"
 
 # ---- A: same commit -----------------------------------------------------------
 d="$(copy_base)"; setf "$d" 2 head_sha '"0000000000000000000000000000000000000000"'
@@ -414,10 +414,14 @@ expect_refuse "every shard from a runner that is not this aggregator's version" 
 d="$(copy_base)"; for n in 0 1 2; do setf "$d" $n portable_ci_version '""'; done
 expect_refuse "empty runner version on every shard" H merge "$d"
 # F: the guard match is anchored at the start of the node id
-src="$(sed -n '/^_ag_has_file()/p' "$CI")"
-printf 'xtests/test_guard.py::t\nother/tests/test_guard.py::t\n' > "$WORK/nodes.sub"
-printf 'tests/test_guard.py::t\n' > "$WORK/nodes.exact"
-if ! bash -c "$src; _ag_has_file tests/test_guard.py $WORK/nodes.sub" && bash -c "$src; _ag_has_file tests/test_guard.py $WORK/nodes.exact"; then
+src="$(sed -n '/^_ag_guard_hits()/,/^}/p' "$CI")"
+printf 'xtests/test_guard.py::t
+other/tests/test_guard.py::t
+' > "$WORK/nodes.sub"
+printf 'tests/test_guard.py::t
+' > "$WORK/nodes.exact"; printf 'tests/test_guard.py
+' > "$WORK/guard.one"
+if [ -n "$src" ] && [ -z "$(bash -c "$src; _ag_guard_hits $WORK/guard.one gi=0 $WORK/nodes.sub")" ] && [ "$(bash -c "$src; _ag_guard_hits $WORK/guard.one gi=0 $WORK/nodes.exact")" = " 0" ]; then
   ok "check F: guard match is anchored (substring paths do not count)"; else bad "check F anchoring"; fi
 # an inherited shard environment must not turn an UNSHARDED run into a subset (finding 4)
 rm -rf .portable-ci; out="$(CI_SHARD_COUNT=3 CI_SHARD_INDEX=1 CI_SHARD_DIR="$WORK/leak" "$CI" run 2>&1)"
@@ -503,7 +507,7 @@ setcounts() { # DIR N passed skipped xfailed
   setf "$1" "$2" counts "{\"passed\": $3, \"failed\": 0, \"error\": 0, \"skipped\": $4, \"xfailed\": $5, \"xpassed\": 0}"
 }
 d="$(copy_base)"; setcounts "$d" 0 3 1 0; setcounts "$d" 1 2 0 0; setcounts "$d" 2 1 0 1
-out="$(merge "$d")"
+out="$(merge "$d" | grep -v '^portable-ci attest-merge: progress: ')"  # merge folds stderr in; progress lines are not the format under test
 exp_tail="$(printf 'shard 0/3: 3 passed, 0 failed, 0 errors, 1 skipped\nshard 1/3: 2 passed, 0 failed, 0 errors, 0 skipped\nshard 2/3: 1 passed, 0 failed, 0 errors, 0 skipped\ntotal: 6 passed, 0 failed, 0 errors, 1 skipped')"
 if [ "$(printf '%s\n' "$out" | tail -4)" = "$exp_tail" ]; then ok "counts: per-shard lines and total equal the sum of the 3 fixture shards (6/0/0/1)"
 else bad "counts totals: $out"; fi
@@ -611,6 +615,86 @@ sed -i 's|^  "portable_ci_version": .*|  "portable_ci_version": "0.11.0",|' "$V2
 expect_mentions "shards disagreeing on portable_ci_version name both versions" H "disagree on portable_ci_version: 0.10.2 vs 0.11.0" \
   "$CI" attest-merge --head "$HEAD2" "$V2/s0/shard-result.json" "$V2/s1/shard-result.json" "$V2/s2/shard-result.json"
 cd "$REPO" || exit 1
+
+# ---- one pass per shard, not one process per executed file (attest-merge speed) -----------------
+# The per-file plan check started 4-5 processes per executed file and the guard check one awk per guard
+# file per shard: ~30 minutes for a 1,900-file suite where process start is slow (Git Bash on Windows).
+# Known answers for the two single-pass helpers, then a count of the awk/grep/sed processes one
+# aggregation starts, which must not grow with the number of executed files or guard files.
+src="$(sed -n '/^_ag_plan_misassigned()/,/^}/p' "$CI"; sed -n '/^_ag_guard_hits()/,/^}/p' "$CI")"
+U="$WORK/unit"; mkdir -p "$U"
+printf 'tests/a.py\t1\ntests/b.py\t2\ntests/c.py\t01\ntests/s.py::g0\t1\n' > "$U/plan"
+printf 'tests/s.py\n' > "$U/split"; printf 'tests/guard.py\n' > "$U/guards"
+pm() { bash -c "$src; _ag_plan_misassigned \"\$@\"" _ "$U/plan" "$U/split" "$U/guards" "$U/exec" "$1" | paste -sd'|' -; }
+printf 'tests/a.py::t1\ntests/a.py::t2[x::y]\ntests/guard.py::t\ntests/s.py::t\n' > "$U/exec"
+[ "$(pm 1)" = "" ] && ok "plan pass: own file, guard file and split file -> nothing reported" || bad "plan pass (clean): $(pm 1)"
+[ "$(pm 2)" = "tests/a.py|1" ] && ok "plan pass: a file of another shard is reported with its plan shard" || bad "plan pass (wrong shard): $(pm 2)"
+printf 'tests/z.py::t\ntests/b.py::t\ntests/a.py::t\n' > "$U/exec"
+[ "$(pm 1)" = "tests/b.py|2" ] && ok "plan pass: the FIRST bad file in LC_ALL=C order is the one reported" || bad "plan pass (first bad): $(pm 1)"
+printf 'tests/new.py::t\n' > "$U/exec"
+[ "$(pm 1)" = "tests/new.py|" ] && ok "plan pass: a file absent from the plan is reported with an empty plan shard" || bad "plan pass (absent): $(pm 1)"
+printf 'tests/c.py::t\n' > "$U/exec"
+[ "$(pm 1)" = "tests/c.py|01" ] && ok "plan pass: shard indexes compare as strings (01 is not 1)" || bad "plan pass (string compare): $(pm 1)"
+printf 'tests/guard.py\n\ntests/g2.py\ntests/never.py\ntests/guard.py\ntests/g2.py::K\n' > "$U/gl"
+printf 'tests/guard.py::a\ntests/guard.pyx::b\ntests/g2.py::K::m[1::2]\n' > "$U/e0"
+printf 'xtests/guard.py::a\ntests/g2.py::z\ntests/g2.py::z2\n' > "$U/e1"
+gh="$(bash -c "$src; _ag_guard_hits \"\$@\"" _ "$U/gl" gi=0 "$U/e0" gi=1 "$U/e1" | paste -sd'|' -)"
+[ "$gh" = " 0| 0 1|| 0| 0" ] && ok "guard pass: one line per listed guard, lists holding a node of it, starts-with match only" || bad "guard pass: '$gh'"
+gh="$(bash -c "$src; _ag_guard_hits \"\$@\"" _ "$U/gl" | paste -sd'|' -)"
+[ "$gh" = "||||" ] && ok "guard pass: no executed list -> no guard is seen (the caller refuses under F)" || bad "guard pass (no lists): '$gh'"
+
+# widen DIR N: N more test files and N more guard files (one node each, file j in shard j%3); every
+# list, plan, hash and count stays consistent, so the widened set must still attest.
+widen() {
+  local d="$1" n="$2" j s h gl='"tests/test_guard.py"'
+  for ((j = 1; j <= n; j++)); do
+    s=$((j % 3))
+    printf 'tests/test_w%s.py::test_one\ntests/test_wg%s.py::test_one\n' "$j" "$j" >> "$d/s$s/shard-executed.nodes"
+    for h in 0 1 2; do
+      printf 'tests/test_w%s.py::test_one\ntests/test_wg%s.py::test_one\n' "$j" "$j" >> "$d/s$h/shard-collect.nodes"
+      printf 'tests/test_w%s.py\t%s\ntests/test_wg%s.py\t%s\n' "$j" "$s" "$j" "$s" >> "$d/s$h/shard-partition.plan"
+    done
+    gl="$gl, \"tests/test_wg$j.py\""
+  done
+  for s in 0 1 2; do
+    resum "$d" "$s"; setf "$d" "$s" guard_files "[$gl]"
+    setf "$d" "$s" collect_hash "\"$(LC_ALL=C sort "$d/s$s/shard-collect.nodes" | sha256sum | cut -d' ' -f1)\""
+    setf "$d" "$s" partition_hash "\"$(LC_ALL=C sort "$d/s$s/shard-partition.plan" | sha256sum | cut -d' ' -f1)\""
+  done
+}
+SHIM="$WORK/shim"; mkdir -p "$SHIM"
+for t in awk grep sed; do
+  printf '#!/bin/sh\necho %s >> "$SHIM_LOG"\nexec "%s" "$@"\n' "$t" "$(command -v "$t")" > "$SHIM/$t"; chmod +x "$SHIM/$t"
+done
+# count_procs DIR: awk+grep+sed processes one aggregation of DIR starts (its output is kept in $WORK/shim.out)
+count_procs() {
+  : > "$WORK/shim.log"
+  SHIM_LOG="$WORK/shim.log" PATH="$SHIM:$PATH" "$CI" attest-merge --head "$HEADSHA" "$1/s0/shard-result.json" "$1/s1/shard-result.json" "$1/s2/shard-result.json" > "$WORK/shim.out" 2>&1
+  grep -c . "$WORK/shim.log"
+}
+d="$(copy_base)"; np_small="$(count_procs "$d")"
+grep -q 'attestation: passed @' "$WORK/shim.out" && [ "$np_small" -gt 0 ] && ok "process count: the 4-file fixture attests under the counting shims ($np_small awk/grep/sed processes)" || bad "process count (small): $(head -3 "$WORK/shim.out")"
+d="$(copy_base)"; widen "$d" 40; np_wide="$(count_procs "$d")"
+grep -q 'attestation: passed @' "$WORK/shim.out" && ok "wide set: 84 files, 41 guard files -> attested" || bad "wide set: $(head -3 "$WORK/shim.out")"
+[ "$np_wide" = "$np_small" ] && ok "process count: 84 files and 41 guard files start as many processes as 4 files and 1 guard ($np_wide)" \
+  || bad "process count grows with the suite: $np_small processes for 4 files, $np_wide for 84 (a per-file or per-guard loop is back)"
+d="$(copy_base)"; widen "$d" 40  # w7 and w10 both ran in shard 1; the plan now says shard 2 for both
+for s in 0 1 2; do sed -i 's/^\(tests\/test_w7\.py\|tests\/test_w10\.py\)\t1$/\1\t2/' "$d/s$s/shard-partition.plan"; done
+h="$(LC_ALL=C sort "$d/s0/shard-partition.plan" | sha256sum | cut -d' ' -f1)"; for s in 0 1 2; do setf "$d" "$s" partition_hash "\"$h\""; done
+expect_mentions "two misassigned files: the first in C order is named, with both shards" D "does not assign to it: tests/test_w10.py (plan shard: 2, executed in shard 1)" merge "$d"
+if merge "$d" | grep -q 'does not assign to it: tests/test_w7.py'; then bad "the second misassigned file was reported too (one refusal per shard)"; else ok "check D: only the first misassigned file of a shard is reported"; fi
+d="$(copy_base)"; widen "$d" 40; sed -i '/^tests\/test_wg5\.py::/d' "$d/s2/shard-executed.nodes"; resum "$d" 2
+expect_mentions "wide set: one of 41 guard files executed in no shard" F "guard file tests/test_wg5.py has no executed node in any shard" merge "$d"
+d="$(copy_base)"; widen "$d" 40; printf 'tests/test_wg5.py::test_one\n' >> "$d/s0/shard-executed.nodes"; resum "$d" 0
+expect_mentions "wide set: one of 41 guard files executed in shards 0 and 2" F "guard file tests/test_wg5.py executed in more than one shard (shards: 0 2)" merge "$d"
+
+# ---- progress goes to stderr, never to stdout ---------------------------------------------------
+d="$(copy_base)"
+"$CI" attest-merge --head "$HEADSHA" "$d/s0/shard-result.json" "$d/s1/shard-result.json" "$d/s2/shard-result.json" > "$WORK/prog.out" 2> "$WORK/prog.err"
+if head -1 "$WORK/prog.out" | grep -q '^portable-ci attestation: passed @' && ! grep -q 'progress' "$WORK/prog.out"; then ok "progress: stdout still starts with the attestation and carries no progress line"
+else bad "progress leaked to stdout: $(head -2 "$WORK/prog.out")"; fi
+if grep -q '^portable-ci attest-merge: progress: check D: ' "$WORK/prog.err" && grep -q '^portable-ci attest-merge: progress: check F: ' "$WORK/prog.err"; then ok "progress: stderr names the partition (D) and guard (F) passes as they start"
+else bad "no progress line on stderr: $(cat "$WORK/prog.err")"; fi
 
 # ---- CLI surface ------------------------------------------------------------
 cd "$REPO" || exit 1

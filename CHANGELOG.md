@@ -11,6 +11,20 @@ a merged change is not yet a release.
 
 ## [Unreleased]
 
+### Fixed
+- **`ci attest-merge` no longer starts a process per executed test file.** Check D (recorded plan) ran
+  `printf | grep`, `grep` and `awk` for every executed file of every shard, and check F ran one `awk` per guard
+  file per shard: about 12,000 short-lived processes for a 1,900-file, 173-guard, K=6 suite. Where process start
+  is slow (Git Bash on Windows) one aggregation took about 30 minutes. Each check is now one `awk` pass per
+  shard (D) or one pass over all shards (F). The verdict is unchanged: the same first misassigned file in
+  `LC_ALL=C` order, the same refusal text, the same attestation line. The mod-K fallback (no recorded plan) still
+  hashes each file once.
+
+### Added
+- **`ci attest-merge` prints progress on stderr** (`portable-ci attest-merge: progress: check D: ...`, `check F:
+  ...`, and every 200 files in the mod-K fallback), so a quiet log is not taken for a hang. Stdout is unchanged:
+  the attestation line comes first, and a refusal prints nothing there.
+
 ## [0.11.1]
 
 ### Fixed
