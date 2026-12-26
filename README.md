@@ -364,7 +364,8 @@ not counted in the `N/N checks`. The result also records `head_sha`, `tree_clean
 
 `attest-merge` prints ONE line, and only if every check holds; otherwise it prints
 `REFUSED [X]: ...` (X is the first failed check, others listed) on stderr, nothing on
-stdout, and exits 1:
+stdout, and exits 1. Progress lines (`portable-ci attest-merge: progress: ...`) go to stderr in
+both cases, so read the attestation from stdout. The checks:
 
 - **A** every shard at the full 40-char head passed to `--head` (REQUIRED: without it nothing says which commit is being attested), clean tree at start and end, not behind remote `main` at shard time, and the head still contains the CURRENT remote `main` at attest time (`git ls-remote`, or `--main SHA`; `--no-main-check` opts out and is your call)
 - **B** equal environment fingerprints

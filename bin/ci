@@ -1772,8 +1772,44 @@ _rj_obj() {
   _rj "$1" "$2" | sed 's/^{//; s/}$//' | sed 's/, "/\n"/g' | sed -n 's/^"\([^"]*\)": "\{0,1\}\([^"]*\)"\{0,1\}$/\1=\2/p'
 }
 
-# Does the node list contain a node of FILE (line starting `FILE::`, literal match)?
-_ag_has_file() { awk -v p="$1::" 'index($0, p) == 1 { f = 1 } END { exit !f }' "$2"; }
+# Progress on stderr (stdout carries only the attestation): a quiet log must not be taken for a hang.
+_ag_progress() { printf 'portable-ci attest-merge: progress: %s\n' "$1" >&2; }
+
+# Check D, recorded plan: the first executed file (LC_ALL=C order) that the plan does not assign to shard ME.
+# Guard files and split files are skipped (checked elsewhere). Prints two lines, the file and its plan shard
+# (empty = not in the plan), or nothing when every file is in its own shard. ONE awk pass per shard: the
+# earlier loop started 4-5 processes per executed file, which took ~30 minutes for a 1,900-file suite where
+# process start is slow (Git Bash on Windows). Paths are compared as strings; ME comes in through ENVIRON so
+# it is not escape-processed.
+_ag_plan_misassigned() { # PLAN_BODY SPLITFILES GUARDLIST EXECUTED ME
+  sed 's/::.*//' "$4" | LC_ALL=C sort -u | AG_ME="$5" awk -F'\t' '
+    src == "plan"  { if (!($1 in plan)) plan[$1] = $2; next }
+    src == "split" { issplit[$0] = 1; next }
+    src == "guard" { isguard[$0] = 1; next }
+    found || $0 == "" || ($0 in isguard) || ($0 in issplit) { next }
+    { ps = ($0 in plan) ? plan[$0] : ""
+      if ((ps "") != (ENVIRON["AG_ME"] "")) { print $0; print ps; found = 1 } }
+  ' src=plan "$1" src=split "$2" src=guard "$3" src=exec -
+}
+
+# Check F: for each guard file (non-empty lines of GUARDLIST, in order, one output line each) the positions
+# of the executed-node lists that hold a node of it, i.e. a line starting `<guard>::` (literal match).
+# Operands after GUARDLIST come in pairs `gi=<position> <executed list>`. ONE awk pass over all lists (the
+# earlier loop ran one awk per guard file per shard). Every `::` in a line is tried, overlapping ones too,
+# so the result equals a starts-with test for each guard.
+_ag_guard_hits() { # GUARDLIST [gi=N EXECUTED]...
+  local gl="$1"; shift
+  awk '
+    src == "guard" { if ($0 != "") { order[++ng] = $0; isguard[$0] = 1 }; next }
+    { rest = $0; off = 0
+      while ((c = index(rest, "::")) > 0) {
+        p = substr($0, 1, off + c - 1)
+        if ((p in isguard) && !((p, gi) in ran)) { ran[p, gi] = 1; hits[p] = hits[p] " " gi }
+        off += c; rest = substr(rest, c + 1)
+      } }
+    END { for (j = 1; j <= ng; j++) print hits[order[j]] }
+  ' src=guard "$gl" src=exec "$@"
+}
 
 # sha256(path) mod K, digit by digit so it needs no big integers.
 _path_shard() {
@@ -1991,6 +2027,8 @@ attest_merge() {
     coll="$(LC_ALL=C sort "${cfile[0]}")"; tot="$(printf '%s\n' "$coll" | grep -c . || true)"
   fi
   union="$(mktemp)"; : > "$union"
+  local gl_tmp; gl_tmp="$(mktemp)"
+  _ag_progress "check D: partition of $tot collected node id(s) over $n shard(s)"
   local sum_all=0 nex nsum
   # The partition rule: the recorded plan when every shard shipped one (checked for integrity first), else
   # sha256(path) mod K. plan_mode is plan | modk | bad (integrity failed: no per-file rule is applied).
@@ -2076,22 +2114,20 @@ EOF_GE
     local pth bad="" pshard=""
     case "$k0" in ''|*[!0-9]*|0) ;; *)
       if [ "$plan_mode" = plan ]; then
-        while IFS= read -r pth; do
-          [ -n "$pth" ] || continue
-          printf '%s\n' "$gl" | grep -qxF -- "$pth" && continue
-          # a split file is checked per group below, not per file
-          [ "$plan_fmt" = 2 ] && grep -qxF -- "$pth" "$grp_split" && continue
-          pshard="$(PLAN_PTH="$pth" awk -F'\t' '$1 == ENVIRON["PLAN_PTH"] { print $2; exit }' "$pbody")"
-          if [ "$pshard" != "${idx[i]}" ]; then bad="$pth"; break; fi
-        done < <(sed 's/::.*//' "${efile[i]}" | LC_ALL=C sort -u)
+        # a split file (format 2) is checked per group below, not per file
+        local splitf=/dev/null; [ "$plan_fmt" != 2 ] || splitf="$grp_split"
+        printf '%s\n' "$gl" > "$gl_tmp"
+        { IFS= read -r bad; IFS= read -r pshard; } < <(_ag_plan_misassigned "$pbody" "$splitf" "$gl_tmp" "${efile[i]}" "${idx[i]}") || true
         [ -z "$bad" ] || _ag_fail D "shard ${idx[i]} executed a file the recorded partition plan does not assign to it: $bad (plan shard: ${pshard:-none}, executed in shard ${idx[i]})"
         if [ "$plan_fmt" = 2 ]; then
           gerr="$(_ag_groups_exec "$grp_own" "$grp_split" "${efile[i]}" "${idx[i]}")"
           [ -z "$gerr" ] || _ag_fail D "$gerr"
         fi
       elif [ "$plan_mode" = modk ]; then
+        local nchk=0
         while IFS= read -r pth; do
           [ -n "$pth" ] || continue
+          nchk=$((nchk + 1)); [ $((nchk % 200)) -ne 0 ] || _ag_progress "check D: shard ${idx[i]}: $nchk executed files checked against sha256(path) mod $k0"
           printf '%s\n' "$gl" | grep -qxF -- "$pth" && continue
           [ "$(_path_shard "$pth" "$k0")" = "${idx[i]}" ] || { bad="$pth"; break; }
         done < <(sed 's/::.*//' "${efile[i]}" | LC_ALL=C sort -u)
@@ -2133,21 +2169,25 @@ $(_rj_arr "${ok[0]}" once_steps)
 EOF_ST
   done
 
-  local gpth gran gi
+  local gpth gran gi gis
+  local -a gops=()
+  for ((gi = 0; gi < n; gi++)); do
+    if [ -s "${efile[gi]}" ] && [ -r "${efile[gi]}" ]; then gops+=("gi=$gi" "${efile[gi]}"); fi
+  done
+  _rj_arr "${ok[0]}" guard_files > "$gl_tmp"
+  _ag_progress "check F: guard files against $n executed node list(s)"
   while IFS= read -r gpth; do
     [ -n "$gpth" ] || continue
+    IFS= read -r gis <&3 || gis=""
     gran=""
-    for ((gi = 0; gi < n; gi++)); do
-      [ -s "${efile[gi]}" ] || continue
-      if _ag_has_file "$gpth" "${efile[gi]}"; then gran="$gran ${idx[gi]}"; fi
-    done
+    # shellcheck disable=SC2086  # gis is a list of list positions printed by _ag_guard_hits
+    for gi in $gis; do gran="$gran ${idx[gi]}"; done
     case "$gran" in
       '') _ag_fail F "guard file $gpth has no executed node in any shard" ;;
       ' '*' '*) _ag_fail F "guard file $gpth executed in more than one shard (shards:$gran); it must execute exactly once" ;;
     esac
-  done <<EOF_GL
-$(_rj_arr "${ok[0]}" guard_files)
-EOF_GL
+  done < "$gl_tmp" 3< <(_ag_guard_hits "$gl_tmp" ${gops[@]+"${gops[@]}"})
+  rm -f "$gl_tmp"
 
   fi # AG_INCOMPLETE
 
