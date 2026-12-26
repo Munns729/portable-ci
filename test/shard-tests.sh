@@ -414,10 +414,14 @@ expect_refuse "every shard from a runner that is not this aggregator's version" 
 d="$(copy_base)"; for n in 0 1 2; do setf "$d" $n portable_ci_version '""'; done
 expect_refuse "empty runner version on every shard" H merge "$d"
 # F: the guard match is anchored at the start of the node id
-src="$(sed -n '/^_ag_has_file()/p' "$CI")"
-printf 'xtests/test_guard.py::t\nother/tests/test_guard.py::t\n' > "$WORK/nodes.sub"
-printf 'tests/test_guard.py::t\n' > "$WORK/nodes.exact"
-if ! bash -c "$src; _ag_has_file tests/test_guard.py $WORK/nodes.sub" && bash -c "$src; _ag_has_file tests/test_guard.py $WORK/nodes.exact"; then
+src="$(sed -n '/^_ag_guard_hits()/,/^}/p' "$CI")"
+printf 'xtests/test_guard.py::t
+other/tests/test_guard.py::t
+' > "$WORK/nodes.sub"
+printf 'tests/test_guard.py::t
+' > "$WORK/nodes.exact"; printf 'tests/test_guard.py
+' > "$WORK/guard.one"
+if [ -n "$src" ] && [ -z "$(bash -c "$src; _ag_guard_hits $WORK/guard.one gi=0 $WORK/nodes.sub")" ] && [ "$(bash -c "$src; _ag_guard_hits $WORK/guard.one gi=0 $WORK/nodes.exact")" = " 0" ]; then
   ok "check F: guard match is anchored (substring paths do not count)"; else bad "check F anchoring"; fi
 # an inherited shard environment must not turn an UNSHARDED run into a subset (finding 4)
 rm -rf .portable-ci; out="$(CI_SHARD_COUNT=3 CI_SHARD_INDEX=1 CI_SHARD_DIR="$WORK/leak" "$CI" run 2>&1)"
@@ -503,7 +507,7 @@ setcounts() { # DIR N passed skipped xfailed
   setf "$1" "$2" counts "{\"passed\": $3, \"failed\": 0, \"error\": 0, \"skipped\": $4, \"xfailed\": $5, \"xpassed\": 0}"
 }
 d="$(copy_base)"; setcounts "$d" 0 3 1 0; setcounts "$d" 1 2 0 0; setcounts "$d" 2 1 0 1
-out="$(merge "$d")"
+out="$(merge "$d" | grep -v '^portable-ci attest-merge: progress: ')"  # merge folds stderr in; progress lines are not the format under test
 exp_tail="$(printf 'shard 0/3: 3 passed, 0 failed, 0 errors, 1 skipped\nshard 1/3: 2 passed, 0 failed, 0 errors, 0 skipped\nshard 2/3: 1 passed, 0 failed, 0 errors, 0 skipped\ntotal: 6 passed, 0 failed, 0 errors, 1 skipped')"
 if [ "$(printf '%s\n' "$out" | tail -4)" = "$exp_tail" ]; then ok "counts: per-shard lines and total equal the sum of the 3 fixture shards (6/0/0/1)"
 else bad "counts totals: $out"; fi
